@@ -14,6 +14,9 @@ const IMAGE_MODEL_FAST = "@cf/black-forest-labs/flux-2-klein-4b";
 const VIDEO_T2V_MODEL = "alibaba/hh1.1-t2v";
 const VIDEO_I2V_MODEL = "alibaba/hh1.1-i2v";
 const VIDEO_MAX_SECONDS = 15;
+const VOICE_MODEL = "@cf/deepgram/aura-2-en";
+const VOICE_MODEL_FALLBACK = "@cf/deepgram/aura-1";
+const VOICE_MAX_CHARS = 600;
 const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
 
 const PLAN_LIMITS = {
@@ -84,6 +87,11 @@ function randomToken(bytes = 32) {
   return btoa(String.fromCharCode(...a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 function base64Bytes(bytes) { return btoa(String.fromCharCode(...new Uint8Array(bytes))); }
+function base64FromBuffer(buffer) {
+  const bytes = new Uint8Array(buffer); let out = "";
+  for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(out);
+}
 async function sha256(s) { return hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))); }
 async function hmacBase64(secret, text) {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -481,6 +489,40 @@ async function generateImageVideo(request, env, file, prompt, duration = 5) {
     const url = r?.result?.video || r?.video; if (!url) throw new Error("Video model did not return a video URL."); return url;
   } finally { await env.FILES.delete(key); }
 }
+function voiceText(value) { return String(value || "").replace(/\s+/g, " ").trim().slice(0, VOICE_MAX_CHARS); }
+async function runVoiceModel(env, model, text, speaker) {
+  const r = await env.AI.run(model, { text, speaker, encoding: "mp3" }, { returnRawResponse: true });
+  if (r instanceof Response) {
+    if (!r.ok) throw new Error(`Voice model failed (${r.status}).`);
+    return `data:audio/mpeg;base64,${base64FromBuffer(await r.arrayBuffer())}`;
+  }
+  const audio = r?.audio || r?.result?.audio || r?.response;
+  if (typeof audio !== "string" || !audio) throw new Error("Voice model returned no audio.");
+  return `data:audio/mpeg;base64,${audio}`;
+}
+async function generateVoice(env, text, speaker) {
+  // The video models are silent, so the narration is spoken by a separate text-to-speech model.
+  const t = voiceText(text); if (!t) return null;
+  const voice = String(speaker || "").trim().toLowerCase() || "luna";
+  try { return await runVoiceModel(env, VOICE_MODEL, t, voice); }
+  catch (e) {
+    console.log("voice_model_fallback", String(e?.message || e));
+    return await runVoiceModel(env, VOICE_MODEL_FALLBACK, t, voice);
+  }
+}
+async function persistVideo(env, url, origin) {
+  // Keep a same-origin copy so the clip stays playable, downloadable and readable for audio mixing.
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`video fetch ${r.status}`);
+    const type = r.headers.get("content-type") || "video/mp4";
+    const length = Number(r.headers.get("content-length") || 0);
+    if (length > 40 * 1024 * 1024) throw new Error("video too large to copy");
+    const key = `videos/${crypto.randomUUID()}.mp4`;
+    await env.FILES.put(key, await r.arrayBuffer(), { httpMetadata: { contentType: type } });
+    return `${origin}/api/public-file/${encodeURIComponent(key)}`;
+  } catch (e) { console.log("video_persist_failed", String(e?.message || e)); return null; }
+}
 async function decrementVideoCredit(env, userId) {
   await env.DB.prepare("UPDATE users SET video_credits=CASE WHEN video_credits>0 THEN video_credits-1 ELSE 0 END WHERE id=?").bind(userId).run();
 }
@@ -758,8 +800,16 @@ async function handleAI(request, env, user) {
       if (/billing|credit|payment|unified|permission/i.test(msg)) return json(request, { ok: false, code: "VIDEO_BILLING_REQUIRED", error: "Video generation is connected, but your Cloudflare account needs Unified Billing/prepaid AI credits before the third-party video model can run." }, 402);
       throw e;
     }
-    if (!isAdminUser(env, user)) await decrementVideoCredit(env, user.id); await storeMessage(env, user.id, "assistant", "video", "Generated video.");
-    return json(request, { ok: true, type: "video", intent, reply: "Here is your generated video.", videoUrl });
+    videoUrl = (await persistVideo(env, videoUrl, new URL(request.url).origin)) || videoUrl;
+    // The video model itself is silent; the spoken part is produced by a text-to-speech model.
+    const narration = voiceText(form.get("narration") || form.get("voiceText") || "");
+    let voiceUrl = null, voiceError = null;
+    if (narration) {
+      try { voiceUrl = await generateVoice(env, narration, form.get("voice")); }
+      catch (e) { voiceError = String(e?.message || e); console.log("voiceover_failed", voiceError); }
+    }
+    if (!isAdminUser(env, user)) await decrementVideoCredit(env, user.id); await storeMessage(env, user.id, "assistant", "video", voiceUrl ? "Generated video with voice." : "Generated video.");
+    return json(request, { ok: true, type: "video", intent, reply: voiceUrl ? "Here is your video with the voice track." : "Here is your generated video.", videoUrl, voiceUrl, voiceText: narration, voiceError });
   }
   let answer;
   if (file) {
@@ -795,7 +845,7 @@ export default {
       if (request.method === "GET" && path === "/api/config") {
         return json(request, { ok: true, version: "6.0", nemotron_enabled: !!env.NVIDIA_API_KEY, google_enabled: !!env.GOOGLE_CLIENT_ID, google_client_id: env.GOOGLE_CLIENT_ID || "", payments_enabled: !!env.MYFATOORAH_API_KEY, payment_provider: "MyFatoorah", payment_mode: String(env.MYFATOORAH_MODE || "test"), plans: Object.entries(PLAN_PRICES).map(([id,p]) => ({ id, label: planLabel(id), kwd: p.kwd, usd: p.usd })) });
       }
-      if (request.method === "GET" && path === "/") return json(request, { ok: true, name: "NibrasGPT", version: "6.0", features: ["email-auth","google-auth","admin-dashboard","user-controls","myfatoorah-payments","auto-plan-activation","server-usage","chat","image","documents","website","app","code","cad","text-video","image-video","pwa"] });
+      if (request.method === "GET" && path === "/") return json(request, { ok: true, name: "NibrasGPT", version: "6.0", features: ["email-auth","google-auth","admin-dashboard","user-controls","myfatoorah-payments","auto-plan-activation","server-usage","chat","image","documents","website","app","code","cad","text-video","image-video","video-voice","pwa"] });
 
       if (request.method === "POST" && path === "/api/signup") return await handleSignup(request, env);
       if (request.method === "POST" && path === "/api/login") return await handleLogin(request, env);
