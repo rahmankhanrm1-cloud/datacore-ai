@@ -49,7 +49,7 @@
 <div class="composerbox"><div class="composerWrap">
   <div class="attachment" id="attachment"><img class="thumb" id="thumb" alt=""><div class="fileicon" id="fileIcon">📎</div><div class="attxt"><strong id="fileName"></strong><span id="fileMeta"></span></div><button class="remove" id="removeFile">×</button></div>
   <label>Create <select id="createMode"><option value="auto">Auto</option><option value="photo">Text to photo</option><option value="video">Text to video · Hugging Face</option></select></label>
-  <label>Chat model <select id="chatModel"><option value="default">Default</option><option value="nemotron">NVIDIA Nemotron</option></select></label>
+  <label>Chat model <select id="chatModel"><option value="auto" selected>Auto · best model</option><option value="nemotron">NVIDIA Nemotron</option><option value="default">Fast · Llama 4</option></select></label>
   <div class="composer"><button class="attach" id="attachBtn">📎</button><textarea id="input" rows="1" placeholder="Ask anything, attach an image/document, or describe what you want to create…"></textarea><button class="send" id="sendBtn">➤</button></div>
   <div class="hint">AI can make mistakes. Engineering output must be reviewed by a qualified engineer before field use.</div>
   <input type="file" id="fileInput" hidden accept="image/*,.pdf,.docx,.xlsx,.xls,.xlsm,.xlsb,.csv,.ods,.odt,.numbers,.html,.htm,.xml,.txt,.md,.json,.js,.ts,.css,.py,.java,.kt,.dart,.sql,.scr,.lsp,.scad,.dxf">

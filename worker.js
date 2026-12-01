@@ -384,12 +384,13 @@ function systemFor(intent) {
   };
   return map[intent] || map.chat;
 }
-async function runText(env, system, prompt, model) {
+async function runDefaultText(env, system, prompt) {
   const messages = [{ role: "system", content: system }, { role: "user", content: prompt }];
-  if (model !== "nemotron") {
-    const result = await env.AI.run(TEXT_MODEL, { messages, max_tokens: 3000, temperature: 0.25 });
-    return result?.response || "";
-  }
+  const result = await env.AI.run(TEXT_MODEL, { messages, max_tokens: 3000, temperature: 0.25 });
+  return result?.response || "";
+}
+async function runNemotron(env, system, prompt) {
+  const messages = [{ role: "system", content: system }, { role: "user", content: prompt }];
   const key = String(env.NVIDIA_API_KEY || "").trim();
   if (!key) throw new Error("NVIDIA Nemotron has not been configured.");
   const controller = new AbortController();
@@ -417,6 +418,16 @@ async function runText(env, system, prompt, model) {
   const reply = result?.choices?.[0]?.message?.content;
   if (typeof reply !== "string" || !reply.trim()) throw new Error("NVIDIA Nemotron returned no answer. Please retry.");
   return reply;
+}
+async function runText(env, system, prompt, model) {
+  if (model !== "nemotron") return await runDefaultText(env, system, prompt);
+  try {
+    return await runNemotron(env, system, prompt);
+  } catch (e) {
+    // Never fail a chat because the advanced model is busy or unavailable.
+    console.log("nemotron_fallback", String(e?.message || e));
+    return await runDefaultText(env, system, prompt);
+  }
 }
 async function runFlux(env, prompt, sourceBlob = null) {
   const fd = new FormData(); fd.append("prompt", prompt); fd.append("width", "1024"); fd.append("height", "1024");
@@ -699,6 +710,11 @@ async function handleAI(request, env, user) {
   if (!prompt && !file) return json(request, { ok: false, error: "Type a message or attach a file." }, 400);
   if (file && file.size > 12 * 1024 * 1024) return json(request, { ok: false, error: "File is too large. Use a file under 12 MB." }, 413);
   const intent = !file && form.get("mode") === "photo" ? "image_generate" : detectIntent(prompt, file), metric = metricFor(intent, file), allowed = await checkLimit(env, user, metric);
+  const requestedModel = String(form.get("model") || "").trim();
+  // "auto", "default" or no choice resolves automatically: advanced model for the owner, fast model for everyone else.
+  const model = requestedModel && requestedModel !== "auto" && requestedModel !== "default"
+    ? requestedModel
+    : (isAdminUser(env, user) ? "nemotron" : "default");
   if (!allowed.ok) return json(request, { ok: false, error: allowed.message, code: allowed.code, intent }, 402);
   await storeMessage(env, user.id, "user", "text", `${file ? `📎 ${file.name}\n` : ""}${prompt || "Analyze this file"}`);
   if (intent === "image_generate") {
@@ -728,8 +744,8 @@ async function handleAI(request, env, user) {
   let answer;
   if (file) {
     const content = await convertFile(env, file);
-    answer = await runText(env, systemFor(intent === "file_analysis" ? "file_analysis" : intent), `User request:\n${prompt || "Analyze this file and summarize the important information."}\n\nUploaded file: ${file.name}\n\nFile content:\n${content}`, form.get("model"));
-  } else answer = await runText(env, systemFor(intent), prompt, form.get("model"));
+    answer = await runText(env, systemFor(intent === "file_analysis" ? "file_analysis" : intent), `User request:\n${prompt || "Analyze this file and summarize the important information."}\n\nUploaded file: ${file.name}\n\nFile content:\n${content}`, model);
+  } else answer = await runText(env, systemFor(intent), prompt, model);
   const activePlan = PLAN_LIMITS[user.plan] || PLAN_LIMITS.free, metricSpec = activePlan[metric] || activePlan.chat;
   await incrementUsage(env, user.id, metric, metricSpec.period); await storeMessage(env, user.id, "assistant", "text", answer);
   return json(request, { ok: true, type: "text", intent, reply: answer, artifact: artifactFor(intent) });
