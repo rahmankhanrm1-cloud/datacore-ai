@@ -9,9 +9,11 @@ const CORS_BASE = {
 const TEXT_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
 const NEMOTRON_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
-const IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b";
+const IMAGE_MODEL = "@cf/black-forest-labs/flux-2-dev";
+const IMAGE_MODEL_FAST = "@cf/black-forest-labs/flux-2-klein-4b";
 const VIDEO_T2V_MODEL = "alibaba/hh1.1-t2v";
 const VIDEO_I2V_MODEL = "alibaba/hh1.1-i2v";
+const VIDEO_MAX_SECONDS = 15;
 const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
 
 const PLAN_LIMITS = {
@@ -429,11 +431,20 @@ async function runText(env, system, prompt, model) {
     return await runDefaultText(env, system, prompt);
   }
 }
-async function runFlux(env, prompt, sourceBlob = null) {
+function runImageModel(env, model, prompt, sourceBlob) {
   const fd = new FormData(); fd.append("prompt", prompt); fd.append("width", "1024"); fd.append("height", "1024");
   if (sourceBlob) fd.append("input_image_0", sourceBlob, "reference.jpg");
   const encoded = new Response(fd);
-  const r = await env.AI.run(IMAGE_MODEL, { multipart: { body: encoded.body, contentType: encoded.headers.get("content-type") } });
+  return env.AI.run(model, { multipart: { body: encoded.body, contentType: encoded.headers.get("content-type") } });
+}
+async function runFlux(env, prompt, sourceBlob = null) {
+  // FLUX.2 [dev] gives realistic faces and fine detail; the distilled klein model stays as a safety net.
+  let r;
+  try { r = await runImageModel(env, IMAGE_MODEL, prompt, sourceBlob); }
+  catch (e) {
+    console.log("image_model_fallback", String(e?.message || e));
+    r = await runImageModel(env, IMAGE_MODEL_FAST, prompt, sourceBlob);
+  }
   if (!r?.image) throw new Error("Image generation failed.");
   return `data:image/jpeg;base64,${r.image}`;
 }
@@ -453,16 +464,20 @@ function artifactFor(intent) {
   if (intent === "cv") return { kind: "cv", name: "datacore-cv.txt", lang: "" };
   return null;
 }
-async function generateTextVideo(env, prompt) {
-  const r = await env.AI.run(VIDEO_T2V_MODEL, { prompt, duration: 5, ratio: "16:9", resolution: "720P", watermark: false });
+function videoSeconds(value) {
+  const n = Math.round(Number(value || 5));
+  return Number.isFinite(n) ? Math.min(VIDEO_MAX_SECONDS, Math.max(3, n)) : 5;
+}
+async function generateTextVideo(env, prompt, duration = 5) {
+  const r = await env.AI.run(VIDEO_T2V_MODEL, { prompt, duration, ratio: "16:9", resolution: "720P", watermark: false });
   const url = r?.result?.video || r?.video; if (!url) throw new Error("Video model did not return a video URL."); return url;
 }
-async function generateImageVideo(request, env, file, prompt) {
+async function generateImageVideo(request, env, file, prompt, duration = 5) {
   const key = `temp/${crypto.randomUUID()}.jpg`;
   await env.FILES.put(key, await file.arrayBuffer(), { httpMetadata: { contentType: file.type || "image/jpeg" } });
   const origin = new URL(request.url).origin, imageUrl = `${origin}/api/public-file/${encodeURIComponent(key)}`;
   try {
-    const r = await env.AI.run(VIDEO_I2V_MODEL, { image: imageUrl, prompt: prompt || "Animate this image naturally with smooth cinematic camera motion.", duration: 5, resolution: "720P", watermark: false });
+    const r = await env.AI.run(VIDEO_I2V_MODEL, { image: imageUrl, prompt: prompt || "Animate this image naturally with smooth cinematic camera motion.", duration, resolution: "720P", watermark: false });
     const url = r?.result?.video || r?.video; if (!url) throw new Error("Video model did not return a video URL."); return url;
   } finally { await env.FILES.delete(key); }
 }
@@ -709,7 +724,12 @@ async function handleAI(request, env, user) {
   const fv = form.get("file"), file = fv instanceof File && fv.size > 0 ? fv : null;
   if (!prompt && !file) return json(request, { ok: false, error: "Type a message or attach a file." }, 400);
   if (file && file.size > 12 * 1024 * 1024) return json(request, { ok: false, error: "File is too large. Use a file under 12 MB." }, 413);
-  const intent = !file && form.get("mode") === "photo" ? "image_generate" : detectIntent(prompt, file), metric = metricFor(intent, file), allowed = await checkLimit(env, user, metric);
+  // The composer's create mode wins over keyword guessing so the chosen model is always used.
+  const mode = String(form.get("mode") || "");
+  const intent = mode === "photo" && !file ? "image_generate"
+    : mode === "video" ? (file && isImage(file) ? "video_i2v" : "video_t2v")
+    : detectIntent(prompt, file);
+  const duration = videoSeconds(form.get("duration")), metric = metricFor(intent, file), allowed = await checkLimit(env, user, metric);
   const requestedModel = String(form.get("model") || "").trim();
   // "auto", "default" or no choice resolves automatically: advanced model for the owner, fast model for everyone else.
   const model = requestedModel && requestedModel !== "auto" && requestedModel !== "default"
@@ -732,7 +752,7 @@ async function handleAI(request, env, user) {
   }
   if (intent === "video_t2v" || intent === "video_i2v") {
     let videoUrl;
-    try { videoUrl = intent === "video_i2v" ? await generateImageVideo(request, env, file, prompt) : await generateTextVideo(env, prompt); }
+    try { videoUrl = intent === "video_i2v" ? await generateImageVideo(request, env, file, prompt, duration) : await generateTextVideo(env, prompt, duration); }
     catch (e) {
       const msg = String(e?.message || "");
       if (/billing|credit|payment|unified|permission/i.test(msg)) return json(request, { ok: false, code: "VIDEO_BILLING_REQUIRED", error: "Video generation is connected, but your Cloudflare account needs Unified Billing/prepaid AI credits before the third-party video model can run." }, 402);

@@ -34,7 +34,7 @@
     <div class="chips">
       <button class="chip" data-create-mode="photo">🎨 Text to photo</button>
       <button class="chip" data-create-mode="video">🎬 Text to video</button>
-      <button class="chip" id="freeVideoBtn">Photo to video · Free GPU</button>
+      <button class="chip" id="freeVideoBtn">🎬 Free backup video studio</button>
       <button class="chip" data-prompt="Build a complete responsive business website in one HTML file">🌐 Website</button>
       <button class="chip" data-prompt="Build an Android app and give me the full source structure">📱 App</button>
       <button class="chip" data-prompt="Write clean production-ready code for my requirement">💻 Code</button>
@@ -48,7 +48,8 @@
 </div>
 <div class="composerbox"><div class="composerWrap">
   <div class="attachment" id="attachment"><img class="thumb" id="thumb" alt=""><div class="fileicon" id="fileIcon">📎</div><div class="attxt"><strong id="fileName"></strong><span id="fileMeta"></span></div><button class="remove" id="removeFile">×</button></div>
-  <label>Create <select id="createMode"><option value="auto">Auto</option><option value="photo">Text to photo</option><option value="video">Text to video · Hugging Face</option></select></label>
+  <label>Create <select id="createMode"><option value="auto">Auto</option><option value="photo">Text to photo</option><option value="video">Text to video</option></select></label>
+  <label id="videoLenWrap" style="display:none">Video length <select id="videoDuration"><option value="5">5 seconds</option><option value="10">10 seconds</option><option value="15">15 seconds</option></select></label>
   <label>Chat model <select id="chatModel"><option value="auto" selected>Auto · best model</option><option value="nemotron">NVIDIA Nemotron</option><option value="default">Fast · Llama 4</option></select></label>
   <div class="composer"><button class="attach" id="attachBtn">📎</button><textarea id="input" rows="1" placeholder="Ask anything, attach an image/document, or describe what you want to create…"></textarea><button class="send" id="sendBtn">➤</button></div>
   <div class="hint">AI can make mistakes. Engineering output must be reviewed by a qualified engineer before field use.</div>
@@ -81,8 +82,8 @@
 </div></div>
 
 <div class="modal" id="photoVideoModal"><div class="modalcard">
- <div class="modalhead"><h2>Photo to video</h2><button class="iconbtn closeModal" aria-label="Close">×</button></div>
- <p>Choose a photo in the Hugging Face Space below, enter your prompt, set Duration to 5 seconds, and select Generate Video. Shared GPU availability and quotas apply.</p>
+ <div class="modalhead"><h2>Free backup video studio</h2><button class="iconbtn closeModal" aria-label="Close">×</button></div>
+ <p>If the built-in video model is unavailable, this free shared studio still works: choose a photo, enter your prompt, set Duration to 5 seconds, and select Generate Video. Shared GPU availability and quotas apply.</p>
  <a href="https://saravutw-wan2-2-i2v-lightning-4-8step-custom.hf.space" target="_blank" rel="noopener noreferrer">Open video studio in a new tab</a>
  <iframe id="photoVideoFrame" title="Hugging Face photo-to-video studio" style="width:100%;height:62vh;border:0" referrerpolicy="no-referrer"></iframe>
 </div></div>
@@ -152,32 +153,16 @@ document.getElementById("freeVideoBtn").onclick=openPhotoVideo;
 const createMode = document.getElementById("createMode");
 const defaultHint = input.placeholder;
 function updateCreateHint() {
-  input.placeholder = { photo: "Describe the photo you want to create…", video: "Describe your video. Your prompt goes to Lightricks on Hugging Face…" }[createMode.value] || defaultHint;
+  const vw = document.getElementById("videoLenWrap");
+  if (vw) vw.style.display = createMode.value === "video" ? "" : "none";
+  input.placeholder = { photo: "Describe the photo you want to create…", video: "Describe your video (5–15 seconds): subject, action, camera movement, light…" }[createMode.value] || defaultHint;
 }
 createMode.onchange = updateCreateHint;
 document.querySelectorAll("[data-create-mode]").forEach(button => {
   button.onclick = () => { createMode.value = button.dataset.createMode; updateCreateHint(); input.focus(); };
 });
 
-async function createTextVideo(prompt) {
-  const endpoint = "https://lightricks-ltx-video-distilled.hf.space/gradio_api/call/text_to_video";
-  const data = [prompt, "inconsistent motion, blurry", null, null, 512, 704, "text-to-video", 5, 9, 42, true, 1, true];
-  const start = await fetch(endpoint, {method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({data})});
-  if (!start.ok) throw new Error("The shared video studio is unavailable. Please try again later.");
-  const {event_id} = await start.json();
-  if (!event_id) throw new Error("The video job could not start.");
-  const result = await fetch(endpoint + "/" + encodeURIComponent(event_id), {signal: AbortSignal.timeout(300000)});
-  if (!result.ok) throw new Error("Could not retrieve the video job.");
-  const events = (await result.text()).replace(/\r/g, "").split("\n\n");
-  const completed = events.find(event => event.startsWith("event: complete\n"));
-  if (!completed) throw new Error("The video studio could not finish this request. Its shared GPU quota may be busy.");
-  const payload = JSON.parse(completed.split("\n").find(line => line.startsWith("data:")).slice(5));
-  const url = new URL(payload[0].video.url);
-  if (url.origin !== new URL(endpoint).origin) throw new Error("Unexpected video host.");
-  return {type:"video", reply:"Your generated video", videoUrl:url.href};
-}
-
-async function send(){if(document.getElementById("sendBtn").disabled)return;if(!user){showModal("authModal");return}let prompt=input.value.trim(),file=attachedFile;if(!prompt&&!file)return;if(createMode.value!=="auto" && file){alert("Remove the attachment for text-only generation, or choose Auto to use it.");return}history.push({role:"user",kind:"text",content:(file?`📎 ${file.name}\n`:"")+(prompt||"Analyze this file")},{role:"assistant",kind:"text",content:"Working…"});render();let idx=history.length-1;input.value="";autoGrow();document.getElementById("sendBtn").disabled=true;try{let fd=new FormData();fd.append("prompt",prompt);if(createMode.value==="photo")fd.append("mode","photo");fd.append("model",document.getElementById("chatModel").value);if(file)fd.append("file",file,file.name);let d=createMode.value==="video"?await createTextVideo(prompt):await api("/api/ai",{method:"POST",headers:headers(),body:fd});if(d.type==="image")history[idx]={role:"assistant",kind:"image",content:d.reply,url:d.imageDataUrl};else if(d.type==="video")history[idx]={role:"assistant",kind:"video",content:d.reply,url:d.videoUrl};else history[idx]={role:"assistant",kind:"text",content:d.reply,artifact:d.artifact||null};clearAttachment();await refreshMeOnly()}catch(e){history[idx]={role:"assistant",kind:"text",content:"Error: "+e.message};if(e.code==="VIDEO_BILLING_REQUIRED")openPhotoVideo();else if(["UPGRADE_REQUIRED","LIMIT_REACHED","VIDEO_CREDITS_REQUIRED"].includes(e.code))showModal("plansModal")}render();document.getElementById("sendBtn").disabled=false;window.scrollTo({top:document.body.scrollHeight,behavior:"smooth"})}
+async function send(){if(document.getElementById("sendBtn").disabled)return;if(!user){showModal("authModal");return}let prompt=input.value.trim(),file=attachedFile;if(!prompt&&!file)return;if(createMode.value==="photo" && file){alert("Remove the attachment for text-to-photo, or choose Auto to use and edit the image.");return}history.push({role:"user",kind:"text",content:(file?`📎 ${file.name}\n`:"")+(prompt||"Analyze this file")},{role:"assistant",kind:"text",content:"Working…"});render();let idx=history.length-1;input.value="";autoGrow();document.getElementById("sendBtn").disabled=true;try{let fd=new FormData();fd.append("prompt",prompt);if(createMode.value==="photo")fd.append("mode","photo");if(createMode.value==="video"){fd.append("mode","video");fd.append("duration",document.getElementById("videoDuration").value)}fd.append("model",document.getElementById("chatModel").value);if(file)fd.append("file",file,file.name);let d=await api("/api/ai",{method:"POST",headers:headers(),body:fd});if(d.type==="image")history[idx]={role:"assistant",kind:"image",content:d.reply,url:d.imageDataUrl};else if(d.type==="video")history[idx]={role:"assistant",kind:"video",content:d.reply,url:d.videoUrl};else history[idx]={role:"assistant",kind:"text",content:d.reply,artifact:d.artifact||null};clearAttachment();await refreshMeOnly()}catch(e){history[idx]={role:"assistant",kind:"text",content:"Error: "+e.message};if(e.code==="VIDEO_BILLING_REQUIRED")openPhotoVideo();else if(["UPGRADE_REQUIRED","LIMIT_REACHED","VIDEO_CREDITS_REQUIRED"].includes(e.code))showModal("plansModal")}render();document.getElementById("sendBtn").disabled=false;window.scrollTo({top:document.body.scrollHeight,behavior:"smooth"})}
 async function refreshMeOnly(){try{let d=await api("/api/me",{headers:headers()});user=d.user;setUserUI()}catch{}}
 async function showUsage(){if(!user){showModal("authModal");return}try{let d=await api("/api/me",{headers:headers()});user=d.user;setUserUI();document.getElementById("usagePlan").textContent=user.owner_unlimited===true?"Owner Unlimited • No expiry • No plan usage limits":({free:"Free",ai_pro:"AI Pro",builder:"Builder Pro",engineering:"Engineering Pro"}[user.plan]||user.plan)+` • Video credits: ${user.video_credits}`;let g=document.getElementById("usageGrid");g.innerHTML="";Object.entries(d.usage||{}).forEach(([k,v])=>{let x=document.createElement("div");x.className="usageitem";x.innerHTML=`<strong>${esc(k.replace(/_/g," "))}</strong><div>${v.unlimited?"Unlimited access":`${v.used} / ${v.limit} per ${v.period}`}</div>`;g.appendChild(x)});showModal("usageModal")}catch(e){alert(e.message)}}
 async function startCheckout(plan){if(!user){showModal("authModal");return}if(user.owner_unlimited===true){alert("Your Owner account has unlimited access. No subscription payment is required.");return}if(!config?.payments_enabled){alert("Payment gateway is not configured yet. The owner must connect the merchant account first.");return}const button=document.querySelector(`.planBuy[data-plan="${plan}"]`);if(button)button.disabled=true;try{let d=await api("/api/payments/create",{method:"POST",headers:headers(true),body:JSON.stringify({plan})});window.location.href=d.payment_url}catch(e){alert(e.message);if(button)button.disabled=false}}
