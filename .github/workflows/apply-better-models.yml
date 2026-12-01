@@ -1,0 +1,99 @@
+name: Apply NibrasGPT better photo and video models
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-better-models.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: nibrasgpt-apply-better-models
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    name: Apply patch, commit, deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Apply patch and check syntax
+        run: |
+          set -eu
+          python3 scripts/apply-better-models.py
+          node --check worker.js
+          node -e '
+          const fs = require("fs");
+          const html = fs.readFileSync("index.html", "utf8");
+          const blocks = [...html.matchAll(/<script(?![^>]*src=)[^>]*>([\s\S]*?)<\/script>/g)];
+          fs.writeFileSync("/tmp/inline.js", blocks.map((b) => b[1]).join("\n;\n"));
+          if (html.includes("lightricks-ltx-video-distilled")) throw new Error("Hugging Face video path still present");
+          if (!html.includes("id=\"videoDuration\"")) throw new Error("Video length control missing");
+          '
+          node --check /tmp/inline.js
+          grep -F 'flux-2-dev' worker.js > /dev/null
+          echo 'Patch applied; worker.js and page script parse cleanly.'
+
+      - name: Commit the change to main and remove this helper
+        run: |
+          set -eu
+          rm -f .github/workflows/apply-better-models.yml scripts/apply-better-models.py
+          git config user.name 'NibrasGPT Auto Fix'
+          git config user.email 'actions@users.noreply.github.com'
+          git add -A worker.js index.html .github/workflows/apply-better-models.yml scripts/apply-better-models.py
+          git commit -m 'Use FLUX.2 dev photos and the built-in video model with 5-15s lengths'
+          git push origin HEAD:main
+
+      - name: Deploy Cloudflare Worker
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --config wrangler.jsonc --keep-vars
+
+      - name: Rebuild GitHub Pages
+        run: |
+          set -eu
+          url="https://api.github.com/repos/${GITHUB_REPOSITORY}/pages/builds"
+          for attempt in 1 2 3 4 5; do
+            code="$(curl --silent --show-error --output /tmp/pages.json --write-out '%{http_code}' \
+              -X POST -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$url" || true)"
+            if [ "$code" = "201" ] || [ "$code" = "202" ]; then
+              echo "Pages rebuild requested."
+              break
+            fi
+            echo "::warning::Pages rebuild request returned HTTP $code"
+            sleep 10
+          done
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify live API and page
+        run: |
+          set -eu
+          API='https://datacore-ai-api.datacore-solutionswork.workers.dev/'
+          curl --fail --silent --show-error --location --max-time 20 --retry 4 --retry-delay 4 "$API" \
+            | grep -F '"name":"NibrasGPT"' > /dev/null
+          echo 'Worker is live.'
+          SITE='https://rahmankhanrm1-cloud.github.io/datacore-ai/'
+          for attempt in $(seq 1 20); do
+            PAGE="$(curl --silent --show-error --location --max-time 20 "$SITE" || true)"
+            if printf '%s' "$PAGE" | grep -F 'id="videoDuration"' > /dev/null; then
+              echo 'Live page now serves the built-in video model with video length options.'
+              exit 0
+            fi
+            sleep 15
+          done
+          echo '::error::Live page did not pick up the new video length control yet.'
+          exit 1
